@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>EVPN/VXLAN 迁移演练</title>
+<title>EVPN/VXLAN 迁移与 ECN 演练</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -13,8 +13,8 @@
   .sub { color:#7c8aa5; margin-bottom:14px; }
   .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(430px,1fr)); gap:14px; }
   .card { background:#161d2e; border:1px solid #263149; border-radius:8px; padding:12px 14px; }
-  label { display:inline-block; width:86px; color:#9fb0cc; }
-  input { background:#0d1320; border:1px solid #2c3a57; color:#d7e0ee; border-radius:4px;
+  label { display:inline-block; width:96px; color:#9fb0cc; }
+  input, select { background:#0d1320; border:1px solid #2c3a57; color:#d7e0ee; border-radius:4px;
           padding:4px 7px; margin:2px 0; width:220px; font:inherit; }
   button { background:#2456a6; border:0; color:#fff; border-radius:4px; padding:5px 12px;
            margin:4px 4px 4px 0; cursor:pointer; font:inherit; }
@@ -25,6 +25,7 @@
   th,td { border:1px solid #263149; padding:3px 7px; text-align:left; white-space:nowrap; }
   th { color:#8fb8ff; font-weight:normal; background:#131a2a; }
   .ok { color:#5fd68a; } .bad { color:#ff7a6b; } .dim { color:#7c8aa5; }
+  .ce { color:#ffb454; font-weight:bold; }
   .pill { padding:1px 8px; border-radius:9px; font-size:12px; }
   .pill.active { background:#14401f; color:#5fd68a; }
   .pill.withdrawn { background:#3d1a12; color:#ff9b8a; }
@@ -37,11 +38,14 @@
   summary { cursor:pointer; color:#8fb8ff; }
   ol { margin:6px 0 0 18px; padding:0; }
   li { margin:2px 0; }
+  .hint { color:#7c8aa5; font-size:12px; margin:4px 0 8px; line-height:1.5; }
+  .only-ipv4 { display:contents; }
+  body.hide-ipv4 .only-ipv4 { display:none; }
 </style>
 </head>
-<body>
-<h1>EVPN Type-2 / VXLAN 迁移演练 <span class="dim" id="who"></span></h1>
-<div class="sub">单归接入 · 每次迁移用更大序号 · 放行时按当时有效归属发送真实 VXLAN UDP 帧</div>
+<body class="hide-ipv4">
+<h1>EVPN Type-2 / VXLAN 迁移与 ECN 演练 <span class="dim" id="who"></span></h1>
+<div class="sub">单归接入 · 放行时按当时有效归属发送真实 VXLAN UDP 帧 · 外层 IPv4 ECN 以收端实际收到的标记为准（IP_RECVTOS）</div>
 
 <details>
   <summary>演练步骤提示（换址 / 迟到通告 / 撤回）</summary>
@@ -52,6 +56,18 @@
     <li>撤回旧位置通告（seq=1，迟到的旧撤回）→ 应被拒，路由不变。</li>
     <li>撤回当前通告（seq=2）→ 放行 → 帧被丢弃并显示原因。</li>
     <li>提交 seq≤2 的通告 → 被拒；提交 seq=3 → 恢复转发。</li>
+  </ol>
+</details>
+
+<details>
+  <summary>ECN 演练步骤提示（IPv4 试发 / 外层 CE / 解封装规则）</summary>
+  <ol>
+    <li>先在控制面通告目的 MAC→对端 VTEP（如 vtep-b, seq=1）。</li>
+    <li>试帧类型选 <b>IPv4</b>，内层 ECN 选 ECT(0)，外层选“复制内层” → 放行 → 对端实收：外层 ECT(0)，内层保留 ECT(0)。</li>
+    <li>内层保持 ECT(0)，外层选“强制 CE（模拟拥塞）” → 对端实收：外层 CE，内层被改写为 CE（IPv4 头校验和重新计算）。</li>
+    <li>内层选 Not-ECT + 外层强制 CE → 对端直接丢弃，实收表显示丢弃原因。</li>
+    <li>把不同内层/外层标记的帧交错排队后一次放行：每帧共用同一 VTEP UDP 源端口（4789），但各自携带自己的外层标记，逐行核对实收外层 ECN。</li>
+    <li>普通“文本”试帧不含 IP 头，收发行为与原来一致（外层 Not-ECT）。</li>
   </ol>
 </details>
 
@@ -80,13 +96,36 @@
     <div><label>VNI</label><input id="f-vni" value="100"></div>
     <div><label>目的 MAC</label><input id="f-dst" value="00:11:22:33:44:55"></div>
     <div><label>源 MAC</label><input id="f-src" value="02:00:00:00:00:01"></div>
+    <div><label>试帧类型</label>
+      <select id="f-type" onchange="toggleType()">
+        <option value="text">文本（原始载荷，同原演练）</option>
+        <option value="ipv4">IPv4（内层 IP/UDP，可选 ECN）</option>
+      </select>
+    </div>
+    <div class="only-ipv4"><label>内层 ECN</label>
+      <select id="f-inner-ecn">
+        <option value="0">Not-ECT (00)</option>
+        <option value="1">ECT(1) (01)</option>
+        <option value="2" selected>ECT(0) (10)</option>
+        <option value="3">CE (11)</option>
+      </select>
+    </div>
+    <div class="only-ipv4"><label>外层 ECN</label>
+      <select id="f-outer-mode">
+        <option value="copy" selected>复制内层 ECN</option>
+        <option value="force-ce">强制 CE（模拟 underlay 拥塞）</option>
+      </select>
+    </div>
+    <div class="only-ipv4"><label>内层源 IP</label><input id="f-inner-src-ip" value="10.10.0.10"></div>
+    <div class="only-ipv4"><label>内层目的 IP</label><input id="f-inner-dst-ip" value="10.10.0.20"></div>
     <div><label>载荷</label><input id="f-payload" value="hello-vxlan"></div>
+    <div class="hint">IPv4 试帧的载荷封装为内层 UDP（49152→8080）；外层 ECN 默认复制内层两比特，选“强制 CE”时无论内层为何外层都发 CE。</div>
     <button onclick="enqueue()">排队</button>
     <button class="warn" onclick="release()">放行全部</button>
     <button class="ghost" onclick="clearQueue()">清空队列</button>
     <div id="release-result"></div>
     <table id="queue">
-      <thead><tr><th>#</th><th>VNI</th><th>目的 MAC</th><th>源 MAC</th><th>载荷</th><th>入队</th></tr></thead>
+      <thead><tr><th>#</th><th>类型</th><th>VNI</th><th>目的 MAC</th><th>内层 ECN</th><th>外层</th><th>载荷</th><th>入队</th></tr></thead>
       <tbody></tbody>
     </table>
   </div>
@@ -94,19 +133,25 @@
   <div class="card">
     <h2>本 VTEP 实收帧（VXLAN 解封装）</h2>
     <table id="received">
-      <thead><tr><th>时间</th><th>VNI</th><th>目的 MAC</th><th>源 MAC</th><th>载荷</th><th>来自</th></tr></thead>
+      <thead><tr>
+        <th>时间</th><th>类型</th><th>VNI</th><th>目的 MAC</th>
+        <th>实收外层 ECN</th><th>内层 ECN（收后）</th><th>载荷 / 结果</th><th>来自</th>
+      </tr></thead>
       <tbody></tbody>
     </table>
+    <div class="hint">外层 ECN 取自收到的外层 IPv4 头（IP_RECVTOS 实际值）。外层 CE 且内层 Not-ECT 的帧被丢弃并注明原因；外层 CE 且内层可 ECT 时内层改写为 CE 并校正 IPv4 头校验和；其余情况内层原值保留。</div>
   </div>
 </div>
 
 <div class="card" style="margin-top:14px">
-  <h2>事件日志（控制面决策 / 发送 / 丢弃原因）</h2>
+  <h2>事件日志（控制面决策 / 发送 / CE 改写 / 丢弃原因）</h2>
   <div class="log" id="events"></div>
 </div>
 
 <script>
 const $ = id => document.getElementById(id);
+const ECN_NAMES = ['Not-ECT', 'ECT(1)', 'ECT(0)', 'CE'];
+const ecnLabel = v => (v === null || v === undefined) ? '—' : `${ECN_NAMES[v]} (${String(v).padStart(2,'0')})`;
 
 async function api(method, path, body) {
   const opt = { method, headers: { 'Content-Type': 'application/json' } };
@@ -117,12 +162,15 @@ async function api(method, path, body) {
   return data;
 }
 
-function esc(s) { return String(s); }
 function cell(tr, text, cls) {
   const td = document.createElement('td');
-  td.textContent = esc(text);
+  td.textContent = String(text);
   if (cls) td.className = cls;
   tr.appendChild(td);
+}
+
+function toggleType() {
+  document.body.classList.toggle('hide-ipv4', $('f-type').value !== 'ipv4');
 }
 
 async function evpn(kind) {
@@ -143,11 +191,21 @@ async function evpn(kind) {
 }
 
 async function enqueue() {
+  const isIpv4 = $('f-type').value === 'ipv4';
+  const body = {
+    vni: +$('f-vni').value, dst_mac: $('f-dst').value,
+    src_mac: $('f-src').value, payload: $('f-payload').value,
+    frame_type: $('f-type').value,
+  };
+  if (isIpv4) {
+    body.inner_ecn = +$('f-inner-ecn').value;
+    body.outer_ecn_mode = $('f-outer-mode').value;
+    body.inner_src_ip = $('f-inner-src-ip').value;
+    body.inner_dst_ip = $('f-inner-dst-ip').value;
+  }
   try {
-    await api('POST', '/api/queue', {
-      vni: +$('f-vni').value, dst_mac: $('f-dst').value,
-      src_mac: $('f-src').value, payload: $('f-payload').value,
-    });
+    await api('POST', '/api/queue', body);
+    $('release-result').textContent = '';
   } catch (e) { $('release-result').textContent = '✖ ' + e.message; $('release-result').className = 'bad'; }
   refresh();
 }
@@ -157,7 +215,7 @@ async function release() {
   try {
     const r = await api('POST', '/api/release');
     const parts = r.results.map(x =>
-      x.action === 'tx' ? `#${x.id}→${x.vtep}(seq=${x.seq})` :
+      x.action === 'tx' ? `#${x.id}→${x.vtep}(外层${x.outer_ecn_name})` :
       x.action === 'drop' ? `#${x.id} 丢弃:${x.reason}` : `#${x.id} 错误:${x.reason}`);
     out.textContent = r.released ? parts.join(' | ') : '队列为空';
     out.className = r.results.some(x => x.action !== 'tx') ? 'bad' : 'ok';
@@ -169,7 +227,7 @@ async function clearQueue() { await api('POST', '/api/queue/clear'); refresh(); 
 
 function render(st) {
   $('who').textContent =
-    `— 本机 ${st.self.name}  VTEP ${st.self.vtep_ip}  UDP/${st.self.vxlan_port}`;
+    `— 本机 ${st.self.name}  VTEP ${st.self.vtep_ip}  UDP/${st.self.vxlan_port}  外层模式:${st.self.overlay_mode}`;
 
   const rb = $('routes').querySelector('tbody'); rb.textContent = '';
   for (const r of st.routes) {
@@ -188,7 +246,12 @@ function render(st) {
   const qb = $('queue').querySelector('tbody'); qb.textContent = '';
   for (const f of st.queue) {
     const tr = document.createElement('tr');
-    cell(tr, f.id); cell(tr, f.vni); cell(tr, f.dst_mac); cell(tr, f.src_mac);
+    cell(tr, f.id);
+    cell(tr, f.frame_type === 'ipv4' ? 'IPv4' : '文本');
+    cell(tr, f.vni); cell(tr, f.dst_mac);
+    cell(tr, f.frame_type === 'ipv4' ? f.inner_ecn_name : '—');
+    cell(tr, f.frame_type === 'ipv4'
+      ? (f.outer_ecn_mode === 'force-ce' ? '强制 CE' : '复制内层') : '—');
     cell(tr, f.payload); cell(tr, f.queued_at);
     qb.appendChild(tr);
   }
@@ -196,8 +259,23 @@ function render(st) {
   const vb = $('received').querySelector('tbody'); vb.textContent = '';
   for (const r of st.received) {
     const tr = document.createElement('tr');
-    cell(tr, r.ts); cell(tr, r.vni); cell(tr, r.dst_mac); cell(tr, r.src_mac);
-    cell(tr, r.payload); cell(tr, r.from);
+    cell(tr, r.ts);
+    cell(tr, r.inner_kind === 'ipv4' ? 'IPv4' : '文本');
+    cell(tr, r.vni); cell(tr, r.dst_mac);
+    const outerIsCe = r.outer_ecn === 3;
+    cell(tr, ecnLabel(r.outer_ecn), outerIsCe ? 'ce' : '');
+    if (r.action === 'drop') {
+      cell(tr, '— 丢弃 —', 'bad');
+      cell(tr, '丢弃：' + r.reason, 'bad');
+    } else if (r.inner_kind === 'ipv4') {
+      cell(tr, ecnLabel(r.inner_ecn_final), r.inner_ecn_final === 3 ? 'ce' : '');
+      const ck = r.checksum_ok === false ? ' [校验和错误!]' : '';
+      cell(tr, (r.payload || '') + ck, r.checksum_ok === false ? 'bad' : '');
+    } else {
+      cell(tr, '—');
+      cell(tr, r.payload);
+    }
+    cell(tr, r.from);
     vb.appendChild(tr);
   }
 
@@ -214,6 +292,7 @@ async function refresh() {
   try { render(await api('GET', '/api/state')); } catch (e) { /* keep last view */ }
 }
 setInterval(refresh, 1000);
+toggleType();
 refresh();
 </script>
 </body>

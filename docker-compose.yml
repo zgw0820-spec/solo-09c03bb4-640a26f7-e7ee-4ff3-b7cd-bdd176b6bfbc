@@ -10,6 +10,8 @@ name: evpn-vxlan-drill
 services:
   vtep-a:
     build: ./app
+    cap_add:
+      - NET_RAW
     environment:
       VTEP_NAME: vtep-a
       VTEP_IP: vtep-a
@@ -21,6 +23,8 @@ services:
 
   vtep-b:
     build: ./app
+    cap_add:
+      - NET_RAW
     environment:
       VTEP_NAME: vtep-b
       VTEP_IP: vtep-b
@@ -32,6 +36,8 @@ services:
 
   vtep-c:
     build: ./app
+    cap_add:
+      - NET_RAW
     environment:
       VTEP_NAME: vtep-c
       VTEP_IP: vtep-c
