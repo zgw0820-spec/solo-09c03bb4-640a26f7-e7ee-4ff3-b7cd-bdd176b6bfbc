@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>EVPN/VXLAN 迁移演练</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+         background:#0f1420; color:#d7e0ee; margin:0; padding:16px; font-size:14px; }
+  h1 { font-size:18px; margin:0 0 4px; }
+  h2 { font-size:15px; margin:0 0 8px; color:#8fb8ff; }
+  .sub { color:#7c8aa5; margin-bottom:14px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(430px,1fr)); gap:14px; }
+  .card { background:#161d2e; border:1px solid #263149; border-radius:8px; padding:12px 14px; }
+  label { display:inline-block; width:86px; color:#9fb0cc; }
+  input { background:#0d1320; border:1px solid #2c3a57; color:#d7e0ee; border-radius:4px;
+          padding:4px 7px; margin:2px 0; width:220px; font:inherit; }
+  button { background:#2456a6; border:0; color:#fff; border-radius:4px; padding:5px 12px;
+           margin:4px 4px 4px 0; cursor:pointer; font:inherit; }
+  button.warn { background:#a63d24; }
+  button.ghost { background:#3a4a6b; }
+  button:hover { filter:brightness(1.15); }
+  table { border-collapse:collapse; width:100%; margin-top:6px; }
+  th,td { border:1px solid #263149; padding:3px 7px; text-align:left; white-space:nowrap; }
+  th { color:#8fb8ff; font-weight:normal; background:#131a2a; }
+  .ok { color:#5fd68a; } .bad { color:#ff7a6b; } .dim { color:#7c8aa5; }
+  .pill { padding:1px 8px; border-radius:9px; font-size:12px; }
+  .pill.active { background:#14401f; color:#5fd68a; }
+  .pill.withdrawn { background:#3d1a12; color:#ff9b8a; }
+  #evpn-result, #release-result { margin-top:6px; min-height:18px; }
+  .log { max-height:260px; overflow:auto; }
+  .log div { padding:1px 0; border-bottom:1px solid #1c2438; }
+  .k-tx { color:#5fd68a; } .k-drop { color:#ff7a6b; } .k-evpn { color:#8fb8ff; }
+  .k-rx { color:#d9b36c; } .k-info { color:#7c8aa5; }
+  details { margin-bottom:14px; color:#9fb0cc; }
+  summary { cursor:pointer; color:#8fb8ff; }
+  ol { margin:6px 0 0 18px; padding:0; }
+  li { margin:2px 0; }
+</style>
+</head>
+<body>
+<h1>EVPN Type-2 / VXLAN 迁移演练 <span class="dim" id="who"></span></h1>
+<div class="sub">单归接入 · 每次迁移用更大序号 · 放行时按当时有效归属发送真实 VXLAN UDP 帧</div>
+
+<details>
+  <summary>演练步骤提示（换址 / 迟到通告 / 撤回）</summary>
+  <ol>
+    <li>在本机提交通告 MAC→对端 VTEP、seq=1；排队试帧并放行 → 对端页面应看到实收。</li>
+    <li>提交同一 MAC 指向新 VTEP、seq=2（换址，序号更大）→ 放行 → 新位置实收。</li>
+    <li>再提交旧通告 seq=1（迟到）→ 应被拒；放行仍发往新位置。</li>
+    <li>撤回旧位置通告（seq=1，迟到的旧撤回）→ 应被拒，路由不变。</li>
+    <li>撤回当前通告（seq=2）→ 放行 → 帧被丢弃并显示原因。</li>
+    <li>提交 seq≤2 的通告 → 被拒；提交 seq=3 → 恢复转发。</li>
+  </ol>
+</details>
+
+<div class="grid">
+  <div class="card">
+    <h2>EVPN 控制面（Type-2 通告 / 撤回）</h2>
+    <div><label>VNI</label><input id="e-vni" value="100"></div>
+    <div><label>MAC</label><input id="e-mac" value="00:11:22:33:44:55"></div>
+    <div><label>VTEP</label><input id="e-vtep" value="vtep-b" title="主机名或 IP；可带 :port（本机演练用），缺省 4789"></div>
+    <div><label>移动序号</label><input id="e-seq" type="number" value="1" min="0"></div>
+    <button onclick="evpn('advertise')">提交通告</button>
+    <button class="warn" onclick="evpn('withdraw')">撤回指定通告</button>
+    <div id="evpn-result"></div>
+  </div>
+
+  <div class="card">
+    <h2>MAC 路由表（本机视角）</h2>
+    <table id="routes">
+      <thead><tr><th>VNI</th><th>MAC</th><th>VTEP</th><th>Seq</th><th>状态</th><th>更新</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>试帧排队 / 放行</h2>
+    <div><label>VNI</label><input id="f-vni" value="100"></div>
+    <div><label>目的 MAC</label><input id="f-dst" value="00:11:22:33:44:55"></div>
+    <div><label>源 MAC</label><input id="f-src" value="02:00:00:00:00:01"></div>
+    <div><label>载荷</label><input id="f-payload" value="hello-vxlan"></div>
+    <button onclick="enqueue()">排队</button>
+    <button class="warn" onclick="release()">放行全部</button>
+    <button class="ghost" onclick="clearQueue()">清空队列</button>
+    <div id="release-result"></div>
+    <table id="queue">
+      <thead><tr><th>#</th><th>VNI</th><th>目的 MAC</th><th>源 MAC</th><th>载荷</th><th>入队</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>本 VTEP 实收帧（VXLAN 解封装）</h2>
+    <table id="received">
+      <thead><tr><th>时间</th><th>VNI</th><th>目的 MAC</th><th>源 MAC</th><th>载荷</th><th>来自</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card" style="margin-top:14px">
+  <h2>事件日志（控制面决策 / 发送 / 丢弃原因）</h2>
+  <div class="log" id="events"></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+
+async function api(method, path, body) {
+  const opt = { method, headers: { 'Content-Type': 'application/json' } };
+  if (body !== undefined) opt.body = JSON.stringify(body);
+  const r = await fetch(path, opt);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.detail ? JSON.stringify(data.detail) : r.statusText);
+  return data;
+}
+
+function esc(s) { return String(s); }
+function cell(tr, text, cls) {
+  const td = document.createElement('td');
+  td.textContent = esc(text);
+  if (cls) td.className = cls;
+  tr.appendChild(td);
+}
+
+async function evpn(kind) {
+  const body = {
+    vni: +$('e-vni').value, mac: $('e-mac').value,
+    vtep: $('e-vtep').value, seq: +$('e-seq').value,
+  };
+  const out = $('evpn-result');
+  try {
+    const r = await api('POST', '/api/evpn/' + kind, body);
+    out.textContent = (r.accepted ? '✔ 已接受：' : '✖ 已忽略：') + r.reason;
+    out.className = r.accepted ? 'ok' : 'bad';
+  } catch (e) {
+    out.textContent = '✖ 请求失败：' + e.message;
+    out.className = 'bad';
+  }
+  refresh();
+}
+
+async function enqueue() {
+  try {
+    await api('POST', '/api/queue', {
+      vni: +$('f-vni').value, dst_mac: $('f-dst').value,
+      src_mac: $('f-src').value, payload: $('f-payload').value,
+    });
+  } catch (e) { $('release-result').textContent = '✖ ' + e.message; $('release-result').className = 'bad'; }
+  refresh();
+}
+
+async function release() {
+  const out = $('release-result');
+  try {
+    const r = await api('POST', '/api/release');
+    const parts = r.results.map(x =>
+      x.action === 'tx' ? `#${x.id}→${x.vtep}(seq=${x.seq})` :
+      x.action === 'drop' ? `#${x.id} 丢弃:${x.reason}` : `#${x.id} 错误:${x.reason}`);
+    out.textContent = r.released ? parts.join(' | ') : '队列为空';
+    out.className = r.results.some(x => x.action !== 'tx') ? 'bad' : 'ok';
+  } catch (e) { out.textContent = '✖ ' + e.message; out.className = 'bad'; }
+  refresh();
+}
+
+async function clearQueue() { await api('POST', '/api/queue/clear'); refresh(); }
+
+function render(st) {
+  $('who').textContent =
+    `— 本机 ${st.self.name}  VTEP ${st.self.vtep_ip}  UDP/${st.self.vxlan_port}`;
+
+  const rb = $('routes').querySelector('tbody'); rb.textContent = '';
+  for (const r of st.routes) {
+    const tr = document.createElement('tr');
+    cell(tr, r.vni); cell(tr, r.mac); cell(tr, r.vtep); cell(tr, r.seq);
+    const td = document.createElement('td');
+    const pill = document.createElement('span');
+    pill.className = 'pill ' + r.state;
+    pill.textContent = r.state === 'active' ? '生效' : '已撤回';
+    td.appendChild(pill); tr.appendChild(td);
+    cell(tr, r.updated_at);
+    rb.appendChild(tr);
+  }
+  if (!st.routes.length) { const tr = document.createElement('tr'); cell(tr, '（空）', 'dim'); tr.firstChild.colSpan = 6; rb.appendChild(tr); }
+
+  const qb = $('queue').querySelector('tbody'); qb.textContent = '';
+  for (const f of st.queue) {
+    const tr = document.createElement('tr');
+    cell(tr, f.id); cell(tr, f.vni); cell(tr, f.dst_mac); cell(tr, f.src_mac);
+    cell(tr, f.payload); cell(tr, f.queued_at);
+    qb.appendChild(tr);
+  }
+
+  const vb = $('received').querySelector('tbody'); vb.textContent = '';
+  for (const r of st.received) {
+    const tr = document.createElement('tr');
+    cell(tr, r.ts); cell(tr, r.vni); cell(tr, r.dst_mac); cell(tr, r.src_mac);
+    cell(tr, r.payload); cell(tr, r.from);
+    vb.appendChild(tr);
+  }
+
+  const ev = $('events'); ev.textContent = '';
+  for (const e of st.events) {
+    const d = document.createElement('div');
+    d.className = 'k-' + e.kind;
+    d.textContent = `${e.ts} [${e.kind}] ${e.message}`;
+    ev.appendChild(d);
+  }
+}
+
+async function refresh() {
+  try { render(await api('GET', '/api/state')); } catch (e) { /* keep last view */ }
+}
+setInterval(refresh, 1000);
+refresh();
+</script>
+</body>
+</html>

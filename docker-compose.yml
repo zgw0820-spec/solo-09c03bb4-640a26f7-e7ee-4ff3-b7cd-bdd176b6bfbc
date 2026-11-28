@@ -1,0 +1,46 @@
+name: evpn-vxlan-drill
+
+# Three VTEPs on one overlay network. Each container runs the same drill app:
+# REST control plane (simulated EVPN Type-2) + real VXLAN UDP/4789 data plane.
+# Open the pages at http://localhost:8001 (vtep-a), :8002 (vtep-b), :8003 (vtep-c).
+# VTEP addresses used in advertisements are the compose service names
+# (e.g. "vtep-b"), which resolve over the docker network; VXLAN UDP itself
+# is not published to the host — containers exchange it directly.
+
+services:
+  vtep-a:
+    build: ./app
+    environment:
+      VTEP_NAME: vtep-a
+      VTEP_IP: vtep-a
+      VXLAN_PORT: "4789"
+      HTTP_PORT: "8000"
+    ports:
+      - "8001:8000"
+    networks: [evpn]
+
+  vtep-b:
+    build: ./app
+    environment:
+      VTEP_NAME: vtep-b
+      VTEP_IP: vtep-b
+      VXLAN_PORT: "4789"
+      HTTP_PORT: "8000"
+    ports:
+      - "8002:8000"
+    networks: [evpn]
+
+  vtep-c:
+    build: ./app
+    environment:
+      VTEP_NAME: vtep-c
+      VTEP_IP: vtep-c
+      VXLAN_PORT: "4789"
+      HTTP_PORT: "8000"
+    ports:
+      - "8003:8000"
+    networks: [evpn]
+
+networks:
+  evpn:
+    driver: bridge
